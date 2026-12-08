@@ -6,11 +6,19 @@ ChangeDataset.py —— 统一变化检测数据集读取接口实现
 
 依赖：numpy（loader 本体不引入 torch；ndarray→tensor 由调用方负责，见规范第 4 节）。
 """
+
 from __future__ import annotations
 import csv
 import numpy as np
 from pathlib import Path
 from typing import Optional, Callable
+
+# 增强随机源派生函数（由同目录 augment.py 提供）。
+# 导入失败时置 None，loader 退化为不传 rng（仅用增强自身默认流），保持向后兼容。
+try:
+    from augment import seed_for_tile
+except Exception:
+    seed_for_tile = None
 
 # 不要改动默认的datasets文件夹目录结构，参见接口定义契约的目录结构图
 #如果一定要改动，使得数据获取脚本和数据集分离，不要改动data的目录结构，使BASE_DIR指向data的实际上级路径
@@ -59,7 +67,7 @@ INDEX_COLUMNS = ["tile_id", "I1_file", "I2_file", "mask_file", "scene", "split"]
 
 
 class ChangeDataset:
-    """统一变化检测数据集读取接口（规范 v0.1 第 3 节契约的实现）。"""
+    """统一变化检测数据集读取接口（接口契约第 3 节的实现，版本以规范修订记录为准）。"""
 
     def __init__(self, dataset: str, split: str,
                  transform: Optional[Callable] = None) -> None:
@@ -71,6 +79,7 @@ class ChangeDataset:
         self.dataset = dataset
         self.split = split
         self.transform = transform
+        self.epoch = 0  # 训练轮次：调用方每轮开头设 ds.epoch = e；用于派生增强随机源
         self._conf = DATASET_REGISTRY[dataset]
         # 该 split 目录：root / 数据集名 / split 名（规范第 7 节目录树）
         self.split_dir = Path(self._conf["root"]) / dataset / split
@@ -100,9 +109,16 @@ class ChangeDataset:
         I2 = self._load_npy(rec["I2_path"])#同上
         mask = self._load_npy(rec["mask_path"])#同上
 
-        # 第 5 节第 3 点 + 第 3 节 transform 契约：三元组进、三元组出
+        # 第 5 节第 3 点 + 第 3 节 transform 契约：三元组进、三元组出。
+        # 契约要求 loader 内部以 rng = seed_for_tile(tile_id, self.epoch) 派生增强随机源，
+        # 保证“同一 tile 在同一 epoch 增强可复现、不同 worker / 不同 epoch 不退化为同一序列”。
         if self.transform is not None:
-            I1, I2, mask = self.transform(I1, I2, mask)
+            rng = seed_for_tile(rec["tile_id"], self.epoch) if seed_for_tile is not None else None
+            try:
+                I1, I2, mask = self.transform(I1, I2, mask, rng=rng)
+            except TypeError:
+                # 兼容不接受 rng 关键字的旧式三元组 transform（如手写 lambda a,b,m: ...）
+                I1, I2, mask = self.transform(I1, I2, mask)
 
         # 统一为 float32（规范第 4 节 dtype 约定）
         I1 = I1.astype(np.float32, copy=False)
@@ -202,11 +218,9 @@ class ChangeDataset:
         with open(p, "r", encoding="utf-8") as f:
             return sum(1 for _ in csv.DictReader(f))
         
-#自检模块，用于出现问题时检查是否获取数据的脚本出错
+#自检模块，用于出现问题时检查是否为获取数据的脚本出错
 if __name__ == "__main__":
-    """
-    如果更改了
-    """
+    
     import tempfile
     import shutil
     import numpy as np
@@ -267,6 +281,32 @@ if __name__ == "__main__":
                                  transform=lambda a, b, m: (a[:, :, ::-1], b[:, :, ::-1], m[:, :, ::-1]))
         sf = ds_flips[0]
         assert sf["I1"].shape == (3, 256, 256) and 0.0 <= sf["I1"].max() <= 1.0
+
+        # 契约新增随机性落地：loader 内部按 ds.epoch 派生 rng 并传给“接受 rng 的 transform”
+        def _flip_rng(a, b, m, rng=None):
+            # rng 为 numpy Generator（seed_for_tile 派生）；用它决定是否翻转，演示受控随机
+            if rng is not None and rng.random() < 0.5:
+                return a[:, :, ::-1], b[:, :, ::-1], m[:, :, ::-1]
+            return a, b, m
+        ds_rng = ChangeDataset("LEVIR-CD", "train", transform=_flip_rng)
+        ds_rng.epoch = 1  # 模拟训练每轮开头设置轮次
+        sr = ds_rng[0]
+        assert sr["I1"].shape == (3, 256, 256) and 0.0 <= sr["I1"].max() <= 1.0
+        assert sr["tile_id"] == ds[0]["tile_id"]  # rng 只改增强，不改样本身份
+
+        # 随机性现场演示：seed_for_tile 对 (tile_id, epoch) 的派生是确定的——同键同流、异键异流
+        # （augment.py 不在同目录时 seed_for_tile 为 None，自动跳过本演示，不报错）
+        if seed_for_tile is not None:
+            tid = s["tile_id"]
+            r_e0_a = seed_for_tile(tid, 0).random()
+            r_e0_b = seed_for_tile(tid, 0).random()   # 同 tile 同 epoch：应完全相同 -> 可复现
+            r_e1_a = seed_for_tile(tid, 1).random()   # 同 tile 换 epoch：应不同 -> 换遍换增强
+            same_repro = (r_e0_a == r_e0_b)
+            diff_epoch = (r_e0_a != r_e1_a)
+            print("  随机性演示 tile_id   =", tid)
+            print("    同 epoch 两次派生相等（可复现）       =", same_repro)
+            print("    epoch0 与 epoch1 派生不同（换遍换增强） =", diff_epoch)
+            assert same_repro and diff_epoch, "随机性派生不符预期"
 
         # DataLoader collate 模拟（不依赖 torch，手动堆叠验证可堆性）
         stacked = np.stack([ds[i]["I1"] for i in range(len(ds))], axis=0)
